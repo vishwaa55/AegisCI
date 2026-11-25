@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 
 def add(a: float, b: float) -> float:
     """Add two numbers."""
-    return a + b  # test comment
+    return a + b  # test comment  # test comment
 
 
 def divide(a: float, b: float) -> float:
