@@ -30,6 +30,12 @@ def client():
     return TestClient(app)
 
 
+@pytest.fixture
+def auth_headers():
+    secret = os.getenv("AEGIS_WEBHOOK_SECRET")
+    return {"X-Aegis-Secret": secret} if secret else {}
+
+
 # ---------------------------------------------------------------------------
 # Secret Scrubber Tests
 # ---------------------------------------------------------------------------
@@ -66,7 +72,7 @@ def test_scrub_secrets_bearer_and_password():
 # Unified /ci/results Endpoint Tests
 # ---------------------------------------------------------------------------
 
-def test_ci_results_succeeded_run_no_action(client):
+def test_ci_results_succeeded_run_no_action(client, auth_headers):
     """When a CI run passes with 0 findings, returns no_action_required."""
     payload = {
         "repo": "vishwaa55/AegisCI",
@@ -79,14 +85,14 @@ def test_ci_results_succeeded_run_no_action(client):
         "logs": "6 passed in 0.1s",
         "semgrep_json": {"results": [], "errors": []},
     }
-    response = client.post("/ci/results", json=payload)
+    response = client.post("/ci/results", json=payload, headers=auth_headers)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "no_action_required"
     assert data["duplicate"] is False
 
 
-def test_ci_results_functional_failure_dispatch(client, monkeypatch):
+def test_ci_results_functional_failure_dispatch(client, monkeypatch, auth_headers):
     """When a CI run has test failures, triggers functional repair pipeline."""
     # Mock background runner to avoid waiting for live LLM in unit test
     monkeypatch.setattr("backend.main.run_agent_workflow_background", lambda state: None)
@@ -103,7 +109,7 @@ def test_ci_results_functional_failure_dispatch(client, monkeypatch):
         "test_exit_code": 1,
         "logs": "FAILED sample-app/tests/test_calculator.py - AssertionError: 42 != 43",
     }
-    response = client.post("/ci/results", json=payload)
+    response = client.post("/ci/results", json=payload, headers=auth_headers)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "remediation_triggered"
@@ -111,7 +117,7 @@ def test_ci_results_functional_failure_dispatch(client, monkeypatch):
     assert data["duplicate"] is False
 
 
-def test_ci_results_duplicate_suppression(client, monkeypatch):
+def test_ci_results_duplicate_suppression(client, monkeypatch, auth_headers):
     """Submitting the exact same run_id and commit_sha returns already_processed."""
     monkeypatch.setattr("backend.main.run_agent_workflow_background", lambda state: None)
 
@@ -128,12 +134,12 @@ def test_ci_results_duplicate_suppression(client, monkeypatch):
         "logs": "FAILED sample-app/tests/test_calculator.py - AssertionError: 42 != 43",
     }
     # First invocation
-    r1 = client.post("/ci/results", json=payload)
+    r1 = client.post("/ci/results", json=payload, headers=auth_headers)
     assert r1.status_code == 200
     assert r1.json()["status"] == "remediation_triggered"
 
     # Second invocation with same run_id and commit_sha
-    r2 = client.post("/ci/results", json=payload)
+    r2 = client.post("/ci/results", json=payload, headers=auth_headers)
     assert r2.status_code == 200
     data = r2.json()
     assert data["status"] == "already_processed"

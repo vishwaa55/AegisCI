@@ -81,3 +81,4 @@ def hash_user_password(password: str, salt: str = "") -> str:
     hasher = hashlib.md5()
     hasher.update((password + salt).encode("utf-8"))
     return hasher.hexdigest()
+

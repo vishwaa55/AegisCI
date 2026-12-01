@@ -5,10 +5,14 @@ before being stored in the database or passed to LLM prompts.
 """
 
 import re
-from typing import Dict, List, Pattern
+from typing import Any, Dict, List, Pattern
 
 # Common credential patterns
 SECRET_PATTERNS: List[Pattern] = [
+    # PEM Private Keys and Certificates
+    re.compile(r"-----BEGIN[A-Z\s_-]+-----[A-Za-z0-9+/=\s\r\n]+-----END[A-Z\s_-]+-----"),
+    # Authorization Headers
+    re.compile(r"(?i)authorization\s*:\s*(bearer|basic|token)\s+[^\s\r\n]+"),
     # GitHub Tokens
     re.compile(r"gh[pousr]_[A-Za-z0-9_]{36,255}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{22}_[A-Za-z0-9_]{59}"),
@@ -48,3 +52,18 @@ def scrub_secrets(text: str) -> str:
             scrubbed = pattern.sub("[REDACTED_SECRET]", scrubbed)
 
     return scrubbed
+
+
+def scrub_data(val: Any) -> Any:
+    """
+    Recursively scrubs strings in dicts, lists, and primitives.
+    """
+    if isinstance(val, str):
+        return scrub_secrets(val)
+    if isinstance(val, dict):
+        return {scrub_data(k): scrub_data(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [scrub_data(x) for x in val]
+    return val
+
+

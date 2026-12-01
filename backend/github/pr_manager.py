@@ -2,16 +2,24 @@
 GitHub Pull Request Operations and Safety Guardrails for AegisCI.
 
 Ensures:
-- Dedicated fix branches (agent-fix/* or security-fix/*)
-- Never pushes directly to main
-- Human review is mandatory (opens as draft or explicitly requires review)
-- Safe fallback when GitHub token / CLI is not authenticated
+- Dedicated per-run remediation branches (aegisci/<run-id>-functional or aegisci/<run-id>-security)
+- Isolated temporary clone of the target repository (never modifies AegisCI's own repo)
+- Never pushes directly to the base branch
+- Base commit divergence detection before pushing
+- Human review is mandatory (opens as draft PR, never auto-merges)
+- Honest permission-denied handling without fabricating PR URLs
 """
 
 import logging
 import os
+import shutil
 import subprocess
-from typing import Dict, List, Optional, Tuple
+import tempfile
+from typing import Any, Dict, Optional, Tuple
+
+import requests
+
+from backend.utils.scrubber import scrub_secrets
 
 logger = logging.getLogger("aegis.github")
 
@@ -29,6 +37,302 @@ def check_gh_cli_status() -> Tuple[bool, str]:
         return False, f"GitHub CLI unavailable: {e}"
 
 
+def build_remediation_branch_name(run_id: str, pipeline: str) -> str:
+    norm_pipe = "security" if (pipeline or "").lower() == "security" else "functional"
+    clean_id = (run_id or "run").strip().lower()
+    return f"aegisci/{clean_id}-{norm_pipe}"
+
+
+def deliver_remediation_branch_and_pr(
+    repo_name: str,
+    run_id: str,
+    pipeline: str,
+    title: str,
+    description: str,
+    patch_diff: str,
+    base_branch: str = "main",
+    base_commit_sha: Optional[str] = None,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Clones `repo_name` into an isolated temporary directory, verifies `base_branch` has not
+    unexpectedly diverged from `base_commit_sha`, creates `aegisci/<run-id>-<pipeline>`,
+    applies & commits `patch_diff`, pushes the remediation branch, and opens a Draft PR.
+
+    Returns dict with keys:
+      status: "created" | "permission_denied" | "diverged" | "invalid" | "error"
+      remediation_branch, pr_url, pr_number, pr_state, message
+    """
+    remediation_branch = build_remediation_branch_name(run_id, pipeline)
+    if base_branch.strip() == remediation_branch:
+        return {
+            "status": "invalid",
+            "remediation_branch": remediation_branch,
+            "pr_url": None,
+            "pr_number": None,
+            "pr_state": None,
+            "message": "Remediation branch cannot be identical to base branch.",
+        }
+
+    if not patch_diff or not patch_diff.strip():
+        return {
+            "status": "invalid",
+            "remediation_branch": remediation_branch,
+            "pr_url": None,
+            "pr_number": None,
+            "pr_state": None,
+            "message": "No validated patch diff is available to commit.",
+        }
+
+    if not repo_name or "/" not in repo_name or repo_name.startswith("owner/"):
+        return {
+            "status": "invalid",
+            "remediation_branch": remediation_branch,
+            "pr_url": None,
+            "pr_number": None,
+            "pr_state": None,
+            "message": f"Invalid or non-remote repository: {repo_name}",
+        }
+
+    effective_token = token if token is not None else os.getenv("GITHUB_TOKEN")
+    if not effective_token or not effective_token.strip():
+        return {
+            "status": "permission_denied",
+            "remediation_branch": remediation_branch,
+            "pr_url": None,
+            "pr_number": None,
+            "pr_state": None,
+            "message": "GITHUB_TOKEN is missing on the backend. Validated patch is preserved locally for review.",
+        }
+
+    tok = effective_token.strip()
+    owner, repo_slug = repo_name.split("/", 1)
+    headers = {
+        "Authorization": f"Bearer {tok}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "AegisCI-Runner",
+    }
+
+    # 1. Idempotency & branch-overwrite guard on GitHub
+    try:
+        existing_prs = requests.get(
+            f"https://api.github.com/repos/{owner}/{repo_slug}/pulls",
+            headers=headers,
+            params={"head": f"{owner}:{remediation_branch}", "base": base_branch, "state": "open"},
+            timeout=10,
+        )
+        if existing_prs.status_code == 200:
+            prs = existing_prs.json()
+            if isinstance(prs, list) and len(prs) > 0:
+                pr0 = prs[0]
+                return {
+                    "status": "created",
+                    "remediation_branch": remediation_branch,
+                    "pr_url": pr0.get("html_url"),
+                    "pr_number": pr0.get("number"),
+                    "pr_state": pr0.get("state", "open"),
+                    "message": f"Draft PR #{pr0.get('number')} already exists on GitHub.",
+                }
+        existing_br = requests.get(
+            f"https://api.github.com/repos/{owner}/{repo_slug}/branches/{remediation_branch}",
+            headers=headers,
+            timeout=10,
+        )
+        if existing_br.status_code == 200:
+            return {
+                "status": "diverged",
+                "remediation_branch": remediation_branch,
+                "pr_url": None,
+                "pr_number": None,
+                "pr_state": None,
+                "message": f"Branch '{remediation_branch}' already exists on GitHub; refusing to overwrite.",
+            }
+    except requests.RequestException:
+        pass
+
+    # 2. Check base branch head & divergence if base_commit_sha was recorded
+    if base_commit_sha and base_commit_sha != "head":
+        try:
+            b_resp = requests.get(
+                f"https://api.github.com/repos/{owner}/{repo_slug}/branches/{base_branch}",
+                headers=headers,
+                timeout=10,
+            )
+            if b_resp.status_code == 200:
+                current_head = b_resp.json().get("commit", {}).get("sha")
+                if current_head and current_head != base_commit_sha:
+                    return {
+                        "status": "diverged",
+                        "remediation_branch": remediation_branch,
+                        "pr_url": None,
+                        "pr_number": None,
+                        "pr_state": None,
+                        "message": (
+                            f"Base branch '{base_branch}' moved from {base_commit_sha[:8]} "
+                            f"to {current_head[:8]} since remediation started."
+                        ),
+                    }
+        except requests.RequestException:
+            pass
+
+    # 2. Clone into isolated temporary directory, apply patch, commit, and push branch
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_pr_")
+    try:
+        clone_url = f"https://x-access-token:{tok}@github.com/{owner}/{repo_slug}.git"
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+
+        clone_res = subprocess.run(
+            ["git", "clone", "--depth", "1", "--branch", base_branch, clone_url, tmp_dir],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        if clone_res.returncode != 0:
+            err = scrub_secrets((clone_res.stderr or clone_res.stdout or "git clone failed").strip())
+            return {
+                "status": "error",
+                "remediation_branch": remediation_branch,
+                "pr_url": None,
+                "pr_number": None,
+                "pr_state": None,
+                "message": f"Failed to clone {repo_name}@{base_branch}: {err[:250]}",
+            }
+
+        subprocess.run(["git", "config", "user.name", "AegisCI Bot"], cwd=tmp_dir, check=True, env=env)
+        subprocess.run(["git", "config", "user.email", "aegisci-bot@users.noreply.github.com"], cwd=tmp_dir, check=True, env=env)
+        subprocess.run(["git", "checkout", "-B", remediation_branch], cwd=tmp_dir, check=True, env=env)
+
+        from backend.agents.reviewer import apply_patch_to_directory
+        apply_ok, apply_msg = apply_patch_to_directory(tmp_dir, patch_diff)
+        if not apply_ok:
+            return {
+                "status": "error",
+                "remediation_branch": remediation_branch,
+                "pr_url": None,
+                "pr_number": None,
+                "pr_state": None,
+                "message": f"Failed to apply validated patch to {remediation_branch}: {apply_msg}",
+            }
+
+        subprocess.run(["git", "add", "-A"], cwd=tmp_dir, check=True, env=env)
+        commit_type = "fix(security)" if pipeline == "security" else "fix(agent)"
+        commit_msg = f"{commit_type}: validated remediation for {run_id}\n\n{title}"
+        commit_res = subprocess.run(
+            ["git", "commit", "-m", commit_msg],
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if commit_res.returncode != 0:
+            err = scrub_secrets((commit_res.stderr or commit_res.stdout or "git commit failed").strip())
+            return {
+                "status": "error",
+                "remediation_branch": remediation_branch,
+                "pr_url": None,
+                "pr_number": None,
+                "pr_state": None,
+                "message": f"Failed to commit changes: {err[:250]}",
+            }
+
+        pushed_commit_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_dir, text=True, env=env
+        ).strip()
+
+        push_res = subprocess.run(
+            ["git", "push", "-u", "origin", remediation_branch],
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        if push_res.returncode != 0:
+            err = scrub_secrets((push_res.stderr or push_res.stdout or "git push failed").strip())
+            is_perm = any(k in err.lower() for k in ("403", "permission", "denied", "not accessible", "401"))
+            return {
+                "status": "permission_denied" if is_perm else "error",
+                "remediation_branch": remediation_branch,
+                "pr_url": None,
+                "pr_number": None,
+                "pr_state": None,
+                "message": (
+                    f"GitHub write permission denied pushing branch '{remediation_branch}' "
+                    f"(requires contents:write and pull_requests:write). Validated patch is preserved."
+                    if is_perm
+                    else f"Failed to push branch '{remediation_branch}': {err[:250]}"
+                ),
+            }
+
+        # 3b. Compare source and base branches on GitHub to confirm pushed commit
+        compare_ahead_by = None
+        try:
+            cmp_resp = requests.get(
+                f"https://api.github.com/repos/{owner}/{repo_slug}/compare/{base_branch}...{remediation_branch}",
+                headers=headers,
+                timeout=10,
+            )
+            if cmp_resp.status_code == 200:
+                compare_ahead_by = cmp_resp.json().get("ahead_by")
+        except requests.RequestException:
+            pass
+
+        # 4. Create Draft PR via GitHub REST API
+        pr_resp = requests.post(
+            f"https://api.github.com/repos/{owner}/{repo_slug}/pulls",
+            headers=headers,
+            json={
+                "title": f"[AegisCI Draft] {title}",
+                "body": description,
+                "head": remediation_branch,
+                "base": base_branch,
+                "draft": True,
+            },
+            timeout=15,
+        )
+        if pr_resp.status_code in (200, 201):
+            pr_data = pr_resp.json()
+            return {
+                "status": "created",
+                "remediation_branch": remediation_branch,
+                "pushed_commit_sha": pushed_commit_sha,
+                "compare_ahead_by": compare_ahead_by,
+                "pr_url": pr_data.get("html_url"),
+                "pr_number": pr_data.get("number"),
+                "pr_state": pr_data.get("state", "open"),
+                "message": f"Draft PR #{pr_data.get('number')} created on GitHub.",
+            }
+
+        err_body = scrub_secrets(pr_resp.text[:300])
+        is_perm = pr_resp.status_code in (401, 403)
+        return {
+            "status": "permission_denied" if is_perm else "error",
+            "remediation_branch": remediation_branch,
+            "pr_url": None,
+            "pr_number": None,
+            "pr_state": None,
+            "message": (
+                f"GitHub token lacks pull_requests:write permission (HTTP {pr_resp.status_code}). "
+                f"Branch '{remediation_branch}' was pushed and validated patch is preserved."
+                if is_perm
+                else f"GitHub PR creation failed (HTTP {pr_resp.status_code}): {err_body}"
+            ),
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "remediation_branch": remediation_branch,
+            "pr_url": None,
+            "pr_number": None,
+            "pr_state": None,
+            "message": f"PR delivery error: {scrub_secrets(str(exc))[:250]}",
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def create_remediation_pull_request(
     repo_name: str,
     branch_name: str,
@@ -40,84 +344,17 @@ def create_remediation_pull_request(
     is_security: bool = False,
 ) -> Tuple[Optional[str], str]:
     """
-    Safely creates a remediation branch, applies the validated patch, commits,
-    and opens a draft PR on GitHub (via PyGithub or `gh pr create`).
-    If remote is not configured or unauthenticated, prepares the local git branch.
-
-    SAFETY INVARIANT:
-    - Never pushes to main
-    - Always creates Draft PR
-    - Human approval is mandatory before any merge
+    Backward-compatible wrapper around deliver_remediation_branch_and_pr.
+    Never returns a fabricated GitHub PR URL when remote creation fails.
     """
-    if base_branch.strip() == branch_name.strip():
-        raise ValueError("Remediation branch cannot be identical to base branch.")
-
-    prefix = "security-fix" if is_security else "agent-fix"
-    safe_branch = branch_name if branch_name.startswith(f"{prefix}/") else f"{prefix}/{branch_name}"
-
-    token = os.getenv("GITHUB_TOKEN")
-
-    # 1. Ensure local branch exists with committed patch
-    try:
-        curr_branch = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=ROOT_DIR, capture_output=True, text=True
-        ).stdout.strip()
-
-        # Create or switch to branch
-        subprocess.run(["git", "checkout", "-B", safe_branch], cwd=ROOT_DIR, capture_output=True)
-
-        # Apply patch in root
-        from backend.agents.reviewer import apply_patch_to_directory
-        apply_patch_to_directory(ROOT_DIR, patch_diff)
-
-        # Stage and commit
-        subprocess.run(["git", "add", "sample-app/"], cwd=ROOT_DIR, capture_output=True)
-        commit_type = "fix(security)" if is_security else "fix(agent)"
-        commit_msg = f"{commit_type}: automated repair for {incident_id}\n\n{title}"
-        subprocess.run(["git", "commit", "-m", commit_msg], cwd=ROOT_DIR, capture_output=True)
-
-        # Switch back to original branch
-        if curr_branch and curr_branch != safe_branch:
-            subprocess.run(["git", "checkout", curr_branch], cwd=ROOT_DIR, capture_output=True)
-
-    except Exception as e:
-        logger.warning(f"Local git branch preparation encountered warning: {e}")
-
-    # 2. Remote PR via PyGithub
-    if token and repo_name and "/" in repo_name and not repo_name.startswith("owner/"):
-        try:
-            from github import Github, Auth
-            auth = Auth.Token(token)
-            gh = Github(auth=auth)
-            gh_repo = gh.get_repo(repo_name)
-
-            push_res = subprocess.run(
-                ["git", "push", "-u", "origin", safe_branch],
-                cwd=ROOT_DIR, capture_output=True, text=True
-            )
-            if push_res.returncode == 0:
-                pr = gh_repo.create_pull(
-                    title=f"[AegisCI Draft] {title}",
-                    body=description,
-                    head=safe_branch,
-                    base=base_branch,
-                    draft=True,
-                )
-                logger.info(f"Draft PR #{pr.number} created on GitHub: {pr.html_url}")
-                return pr.html_url, f"Draft PR #{pr.number} created on GitHub: {pr.html_url}"
-        except Exception as e:
-            logger.warning(f"PyGithub draft PR creation error: {e}")
-
-    # 3. Fallback: Local branch prepared
-    local_url = (
-        f"https://github.com/{repo_name}/pull/draft-{safe_branch}"
-        if repo_name and "/" in repo_name
-        else f"local://branch/{safe_branch}"
+    pipeline = "security" if is_security else "functional"
+    res = deliver_remediation_branch_and_pr(
+        repo_name=repo_name,
+        run_id=incident_id,
+        pipeline=pipeline,
+        title=title,
+        description=description,
+        patch_diff=patch_diff,
+        base_branch=base_branch,
     )
-    msg = (
-        f"Remediation patch validated and committed to branch '{safe_branch}'. "
-        f"Ready to push to remote when GitHub credentials are configured."
-    )
-    return local_url, msg
-
+    return res.get("pr_url"), res.get("message", "")

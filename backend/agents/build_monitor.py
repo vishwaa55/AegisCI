@@ -16,6 +16,19 @@ def build_monitor_agent(state: AegisAgentState) -> AegisAgentState:
     raw_logs = state.get("raw_logs", "")
     logger.info(f"[{incident_id}] Build-Monitor Agent analyzing failure...")
 
+    # Record failure intake event
+    from backend.services.event_recorder import record_execution_event
+    record_execution_event(
+        run_id=incident_id,
+        event_type="failure_received",
+        stage="triage",
+        agent="build_monitor",
+        title="Failure logs received",
+        summary="Received CI failure event for automated triage and remediation.",
+        status="running",
+        details={"raw_logs_length": len(raw_logs)}
+    )
+
     db = SessionLocal()
     is_flaky = False
     flaky_reason = None
@@ -34,6 +47,26 @@ def build_monitor_agent(state: AegisAgentState) -> AegisAgentState:
 
     if is_flaky:
         logger.info(f"[{incident_id}] Failure identified as known flaky test. Triaged as ignored: {flaky_reason}")
+        record_execution_event(
+            run_id=incident_id,
+            event_type="flaky_detected",
+            stage="triage",
+            agent="build_monitor",
+            title="Flaky failure detected",
+            summary=f"Failure matched known flaky signature: {flaky_reason}",
+            status="neutral",
+            details={"flaky_reason": flaky_reason}
+        )
+        record_execution_event(
+            run_id=incident_id,
+            event_type="final_outcome",
+            stage="resolution",
+            agent="build_monitor",
+            title="Run triaged as flaky",
+            summary=f"Failure ignored: {flaky_reason}",
+            status="neutral",
+            details={"outcome": "ignored_flaky", "flaky_reason": flaky_reason}
+        )
         return {
             **state,
             "is_flaky_ignored": True,
@@ -43,6 +76,15 @@ def build_monitor_agent(state: AegisAgentState) -> AegisAgentState:
         }
 
     logger.info(f"[{incident_id}] Failure is novel. Passing to Diagnosis Agent.")
+    record_execution_event(
+        run_id=incident_id,
+        event_type="build_monitor_triage",
+        stage="triage",
+        agent="build_monitor",
+        title="Triage complete: novel failure",
+        summary="Build monitor verified failure is novel. Passing to diagnosis.",
+        status="passed",
+    )
     return {
         **state,
         "is_flaky_ignored": False,

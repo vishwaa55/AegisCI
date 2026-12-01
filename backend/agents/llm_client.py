@@ -4,7 +4,7 @@ import re
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)
 
 
 class LLMClient:
@@ -24,6 +24,10 @@ class LLMClient:
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.anthropic_model = os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022")
 
+        # Bounded Request Timeout (enforced on client and call levels)
+        self.timeout = float(os.getenv("LLM_REQUEST_TIMEOUT", os.getenv("GROQ_TIMEOUT_SECONDS", "60.0")))
+        self.max_retries = int(os.getenv("LLM_MAX_RETRIES", "3"))
+
         self._init_clients()
 
     def _init_clients(self):
@@ -34,29 +38,29 @@ class LLMClient:
         if self.groq_api_key:
             try:
                 from groq import Groq
-                self._groq_client = Groq(api_key=self.groq_api_key)
+                self._groq_client = Groq(api_key=self.groq_api_key, timeout=self.timeout)
             except Exception as e:
                 print(f"[LLMClient] Warning: Failed to initialize Groq client: {e}")
 
         if self.openai_api_key:
             try:
                 from openai import OpenAI
-                self._openai_client = OpenAI(api_key=self.openai_api_key)
+                self._openai_client = OpenAI(api_key=self.openai_api_key, timeout=self.timeout)
             except Exception as e:
                 print(f"[LLMClient] Warning: Failed to initialize OpenAI client: {e}")
 
         if self.anthropic_api_key:
             try:
                 from anthropic import Anthropic
-                self._anthropic_client = Anthropic(api_key=self.anthropic_api_key)
+                self._anthropic_client = Anthropic(api_key=self.anthropic_api_key, timeout=self.timeout)
             except Exception as e:
                 print(f"[LLMClient] Warning: Failed to initialize Anthropic client: {e}")
 
-    def generate_text(self, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
-        """Generate text using the configured provider with automatic rate limit backoff."""
+    def generate_text(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, timeout: Optional[float] = None) -> str:
+        """Generate text using the configured provider with bounded timeout and rate limit backoff."""
         import time
-        max_retries = 3
-        for attempt in range(max_retries):
+        req_timeout = timeout or self.timeout
+        for attempt in range(self.max_retries):
             try:
                 if self.provider == "groq" and self._groq_client:
                     res = self._groq_client.chat.completions.create(
@@ -66,6 +70,7 @@ class LLMClient:
                             {"role": "user", "content": user_prompt},
                         ],
                         temperature=temperature,
+                        timeout=req_timeout,
                     )
                     return res.choices[0].message.content or ""
 
@@ -77,6 +82,7 @@ class LLMClient:
                             {"role": "user", "content": user_prompt},
                         ],
                         temperature=temperature,
+                        timeout=req_timeout,
                     )
                     return res.choices[0].message.content or ""
 
@@ -87,6 +93,7 @@ class LLMClient:
                         system=system_prompt,
                         messages=[{"role": "user", "content": user_prompt}],
                         temperature=temperature,
+                        timeout=req_timeout,
                     )
                     return res.content[0].text or ""
 
@@ -99,22 +106,31 @@ class LLMClient:
                             {"role": "user", "content": user_prompt},
                         ],
                         temperature=temperature,
+                        timeout=req_timeout,
                     )
                     return res.choices[0].message.content or ""
 
                 raise RuntimeError("No LLM provider client is configured with an active API key.")
             except Exception as e:
                 err_str = str(e).lower()
-                if ("429" in err_str or "rate limit" in err_str or "tokens per minute" in err_str) and attempt < max_retries - 1:
-                    time.sleep(6.0 * (attempt + 1))
+                is_transient = any(code in err_str for code in ["429", "rate limit", "tokens per minute", "tokens per day", "tpd", "503", "504", "server_error", "timeout", "timed out"])
+                is_non_retryable = any(code in err_str for code in ["400", "401", "403", "404", "422", "invalid_api_key", "authentication"])
+                if is_transient and not is_non_retryable and attempt < self.max_retries - 1:
+                    wait_sec = min(2.0 * (2 ** attempt), 10.0)
+                    m = re.search(r"try again in (?:(\d+)m)?([\d\.]+)s", err_str)
+                    if m:
+                        wait_sec = (int(m.group(1) or 0) * 60) + float(m.group(2)) + 2.0
+                    time.sleep(wait_sec)
                     continue
-                raise
+                scrubbed_msg = re.sub(r"gsk_[A-Za-z0-9]+", "gsk_***", str(e))
+                scrubbed_msg = re.sub(r"sk-[A-Za-z0-9]+", "sk-***", scrubbed_msg)
+                raise RuntimeError(scrubbed_msg) from None
 
-    def generate_json(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
-        """Generate structured JSON object using the configured provider with automatic rate limit backoff."""
+    def generate_json(self, system_prompt: str, user_prompt: str, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Generate structured JSON object using the configured provider with bounded timeout."""
         import time
-        max_retries = 3
-        for attempt in range(max_retries):
+        req_timeout = timeout or self.timeout
+        for attempt in range(self.max_retries):
             try:
                 if self.provider == "groq" and self._groq_client:
                     res = self._groq_client.chat.completions.create(
@@ -125,6 +141,7 @@ class LLMClient:
                             {"role": "user", "content": user_prompt},
                         ],
                         temperature=0.1,
+                        timeout=req_timeout,
                     )
                     raw = res.choices[0].message.content or "{}"
                     return self._parse_json(raw)
@@ -138,19 +155,28 @@ class LLMClient:
                             {"role": "user", "content": user_prompt},
                         ],
                         temperature=0.1,
+                        timeout=req_timeout,
                     )
                     raw = res.choices[0].message.content or "{}"
                     return self._parse_json(raw)
 
                 # Fallback: prompt to return json and parse
-                text = self.generate_text(system_prompt + "\nReturn ONLY valid JSON format with no markdown wrappers.", user_prompt, temperature=0.1)
+                text = self.generate_text(system_prompt + "\nReturn ONLY valid JSON format with no markdown wrappers.", user_prompt, temperature=0.1, timeout=req_timeout)
                 return self._parse_json(text)
             except Exception as e:
                 err_str = str(e).lower()
-                if ("429" in err_str or "rate limit" in err_str or "tokens per minute" in err_str) and attempt < max_retries - 1:
-                    time.sleep(6.0 * (attempt + 1))
+                is_transient = any(code in err_str for code in ["429", "rate limit", "tokens per minute", "tokens per day", "tpd", "503", "504", "server_error", "timeout", "timed out"])
+                is_non_retryable = any(code in err_str for code in ["400", "401", "403", "404", "422", "invalid_api_key", "authentication"])
+                if is_transient and not is_non_retryable and attempt < self.max_retries - 1:
+                    wait_sec = min(2.0 * (2 ** attempt), 10.0)
+                    m = re.search(r"try again in (?:(\d+)m)?([\d\.]+)s", err_str)
+                    if m:
+                        wait_sec = (int(m.group(1) or 0) * 60) + float(m.group(2)) + 2.0
+                    time.sleep(wait_sec)
                     continue
-                raise
+                scrubbed_msg = re.sub(r"gsk_[A-Za-z0-9]+", "gsk_***", str(e))
+                scrubbed_msg = re.sub(r"sk-[A-Za-z0-9]+", "sk-***", scrubbed_msg)
+                raise RuntimeError(scrubbed_msg) from None
 
     def _parse_json(self, text: str) -> Dict[str, Any]:
         """Extract and parse JSON from LLM output even if surrounded by markdown code fences."""

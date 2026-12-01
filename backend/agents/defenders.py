@@ -24,9 +24,10 @@ logger = logging.getLogger("aegis.defenders")
 # Shared helper
 # ---------------------------------------------------------------------------
 
-DEFENDER_SYSTEM_PROMPT = (
-    "You are {defender_name}, an expert defensive security engineer for AegisCI.\n"
-    "Your task: generate an independent, minimal fix for the security vulnerability described below.\n\n"
+DEFENDER_A_SYSTEM_PROMPT = (
+    "You are Defender A, an expert conservative defensive security engineer for AegisCI.\n"
+    "PHILOSOPHY: MINIMAL, SURGICAL REMEDIATION.\n"
+    "Focus on preserving existing API signatures, zero disruption to callers, minimal diff size, and precise vulnerability elimination using secure standard library defaults (e.g. parameterized queries, bound parameters, ast.literal_eval, environment variables).\n\n"
     "Output format — produce TWO sections separated by '---PATCH---':\n"
     "Section 1 (plain text):\n"
     "  strategy_name: <one-line name>\n"
@@ -39,17 +40,41 @@ DEFENDER_SYSTEM_PROMPT = (
     "1. Produce a minimal, surgical unified diff — do NOT rewrite the whole file.\n"
     "2. Do NOT modify CI/CD files, Dockerfiles, or secrets.\n"
     "3. Only change the file(s) flagged in the finding.\n"
-    "4. Your proposal must differ in approach from the opposing defender."
+    "4. Ensure your solution preserves backward compatibility for benign callers."
+)
+
+DEFENDER_B_SYSTEM_PROMPT = (
+    "You are Defender B, an architecture and defense-in-depth security engineer for AegisCI.\n"
+    "PHILOSOPHY: DEFENSE IN DEPTH & ROBUST BOUNDARY VALIDATION.\n"
+    "Focus on comprehensive input validation, strict containment, type assertions, fail-closed error handling, and structural mitigation that eliminates the entire vulnerability class (e.g. whitelisting, canonical path verification, strict type enforcement).\n\n"
+    "Output format — produce TWO sections separated by '---PATCH---':\n"
+    "Section 1 (plain text):\n"
+    "  strategy_name: <one-line name>\n"
+    "  security_rationale: <why this fix neutralises the attack vector>\n"
+    "  potential_side_effects: <trade-offs, performance, backward-compat notes>\n"
+    "{critique_section}"
+    "Section 2 (after ---PATCH---):\n"
+    "  A unified diff patch inside a ```diff code block.\n\n"
+    "RULES:\n"
+    "1. Produce a surgical unified diff — do NOT rewrite unrelated functions.\n"
+    "2. Do NOT modify CI/CD files, Dockerfiles, or secrets.\n"
+    "3. Only change the file(s) flagged in the finding.\n"
+    "4. Your proposal must provide robust defense-in-depth and differ in design from minimal ad-hoc fixes."
 )
 
 
-def _read_file_safe(path: str) -> str:
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return f.read()
-        except Exception:
-            return ""
+def _read_file_safe(path: str, workspace_dir: Optional[str] = None) -> str:
+    candidates = []
+    if workspace_dir:
+        candidates.append(os.path.join(workspace_dir, path))
+    candidates.append(path)
+    for cand in candidates:
+        if os.path.isfile(cand):
+            try:
+                with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                    return f.read()
+            except Exception:
+                continue
     return ""
 
 
@@ -58,8 +83,10 @@ def _build_defender_prompt(
     finding: Dict[str, Any],
     attacker_assessment: Optional[Dict[str, Any]],
     file_content: str,
-    counterpart_proposal: Optional[Dict[str, Any]],
-    round_number: int,
+    counterpart_proposal: Optional[Dict[str, Any]] = None,
+    round_number: int = 1,
+    judge_decision: Optional[Dict[str, Any]] = None,
+    retry_feedback: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, str]:
     """Return (system_prompt, user_prompt) for a defender."""
     critique_instruction = ""
@@ -69,8 +96,8 @@ def _build_defender_prompt(
             f"  critique_of_counterpart: <constructive critique of {counterpart_name}'s proposal below>\n"
         )
 
-    system = DEFENDER_SYSTEM_PROMPT.format(
-        defender_name=defender_name,
+    base_prompt = DEFENDER_B_SYSTEM_PROMPT if "defender_b" in defender_name.lower() else DEFENDER_A_SYSTEM_PROMPT
+    system = base_prompt.format(
         critique_section=critique_instruction,
     )
 
@@ -82,6 +109,55 @@ def _build_defender_prompt(
             f"  Attack Vector: {attacker_assessment.get('attack_vector')}\n"
             f"  Exploit Scenario: {attacker_assessment.get('exploit_scenario')}\n"
             f"  Evidence vs Assumptions: {attacker_assessment.get('evidence_vs_assumptions')}\n"
+        )
+
+    judge_feedback_text = ""
+    if round_number >= 2 and judge_decision:
+        rationale = judge_decision.get("rationale", "")
+        if rationale:
+            judge_feedback_text = (
+                f"\nJudge Decision Feedback from Previous Round (REJECTED):\n"
+                f"  Rationale: {rationale}\n"
+                f"  Please address this critique and produce an improved patch.\n"
+            )
+
+    retry_feedback_text = ""
+    if retry_feedback:
+        att_num = retry_feedback.get("attempt_number", 1)
+        fail_reason = retry_feedback.get("failure_reason", "Validation failed")
+        judge_rat = retry_feedback.get("judge_rationale") or retry_feedback.get("rejection_rationale", "")
+        test_out = retry_feedback.get("test_output", "")
+        failed_tests = retry_feedback.get("failed_test_details", "")
+        sem_stat = retry_feedback.get("semgrep_status", "N/A")
+        rem_findings = retry_feedback.get("remaining_target_findings", [])
+        att_stat = retry_feedback.get("attacker_retest_status", "N/A")
+        att_out = retry_feedback.get("attacker_retest_output", "")
+        guidance = retry_feedback.get("suggested_guidance", "")
+        patch_err = retry_feedback.get("patch_application_error", "")
+
+        cumulative = retry_feedback.get("cumulative_failures", [])
+        cum_text = ""
+        if cumulative:
+            cum_text = "\n  Cumulative Attempt History:\n" + "\n".join(
+                f"    - Attempt {cf.get('attempt_number', '?')}: {cf.get('failure_reason', '')} (Judge: {str(cf.get('judge_rationale', ''))[:100]})"
+                for cf in cumulative
+            )
+
+        test_display = failed_tests or (test_out[:400] if test_out else "None")
+        probe_display = att_out[:300] if att_out else "None"
+
+        retry_feedback_text = (
+            f"\n--- PREVIOUS ATTEMPT FAILURE EVIDENCE (Attempt {att_num}) ---\n"
+            f"  Primary Failure Reason: {fail_reason}\n"
+            f"  Patch Application Error: {patch_err if patch_err else 'None (patch applied)'}\n"
+            f"  Judge Rejection Rationale: {judge_rat if judge_rat else 'None'}\n"
+            f"  Semgrep Status: {sem_stat} (Remaining Target Findings: {', '.join(rem_findings) if rem_findings else 'None'})\n"
+            f"  Attacker Exploit Retest Status: {att_stat}\n"
+            f"  Attacker Probe Output: {probe_display}\n"
+            f"  Sandbox Test Failure Details: {test_display}\n"
+            f"  Guidance: {guidance if guidance else 'Develop a revised proposal addressing these validation failures.'}\n"
+            f"{cum_text}\n"
+            f"  CRITICAL INSTRUCTION: Read the previous attempt's failure carefully. Do NOT repeat the same rejected approach. Revise your patch to satisfy Semgrep, pass all sandbox tests, and neutralize attacker exploit.\n"
         )
 
     counterpart_text = ""
@@ -103,6 +179,8 @@ def _build_defender_prompt(
         f"  Message: {finding.get('message', '')}\n"
         f"  Code Snippet:\n```\n{finding.get('code_snippet', '')}\n```\n"
         f"{attacker_text}"
+        f"{judge_feedback_text}"
+        f"{retry_feedback_text}"
         f"{counterpart_text}"
         f"\nAffected File Contents:\n--- File: {file_path} ---\n{file_content}\n\n"
         "Produce your independent remediation proposal:"
@@ -116,8 +194,18 @@ def _parse_defender_response(
 ) -> Dict[str, Any]:
     """Parse the two-section response into a DefenderProposal-like dict."""
     parts = raw.split("---PATCH---", 1)
-    text_section = parts[0].strip()
-    patch_section = clean_diff_markdown(parts[1].strip()) if len(parts) > 1 else ""
+    if len(parts) > 1:
+        text_section = parts[0].strip()
+        patch_section = clean_diff_markdown(parts[1].strip())
+    else:
+        # Fallback: if ---PATCH--- was omitted, extract diff from fences or diff headers
+        patch_section = clean_diff_markdown(raw)
+        if "```" in raw:
+            text_section = raw.split("```", 1)[0].strip()
+        elif "--- " in raw:
+            text_section = raw.split("--- ", 1)[0].strip()
+        else:
+            text_section = raw.strip()
 
     def extract(key: str, text: str) -> str:
         for line in text.splitlines():
@@ -161,7 +249,10 @@ def defender_a_agent(state: AegisAgentState) -> AegisAgentState:
     counterpart = state.get("defender_b_proposal") if round_number >= 2 else None
 
     file_path = finding.get("file_path", "")
-    file_content = _read_file_safe(file_path)
+    file_content = _read_file_safe(file_path, workspace_dir=state.get("workspace_dir"))
+
+    judge_decision = state.get("judge_decision") if round_number >= 2 else None
+    retry_feedback = state.get("retry_feedback")
 
     system, user = _build_defender_prompt(
         defender_name="Defender A",
@@ -170,6 +261,8 @@ def defender_a_agent(state: AegisAgentState) -> AegisAgentState:
         file_content=file_content,
         counterpart_proposal=counterpart,
         round_number=round_number,
+        judge_decision=judge_decision,
+        retry_feedback=retry_feedback,
     )
 
     logger.info(f"[{incident_id}] Defender A generating proposal (round {round_number})...")
@@ -182,6 +275,26 @@ def defender_a_agent(state: AegisAgentState) -> AegisAgentState:
 
     proposal = _parse_defender_response(raw, "defender_a", file_path)
     logger.info(f"[{incident_id}] Defender A strategy: {proposal['strategy_name']}")
+
+    from backend.services.event_recorder import record_execution_event
+    record_execution_event(
+        run_id=incident_id,
+        event_type="defender_proposal",
+        stage="defenders",
+        agent="defender_a",
+        round_num=round_number,
+        discriminator="defender_a",
+        status="proposed",
+        title=f"Defender A: {proposal['strategy_name'][:50]}",
+        summary=f"Minimal remediation proposal: {proposal['security_rationale'][:300]}",
+        details={
+            "strategy_name": proposal["strategy_name"],
+            "patch": proposal["patch_diff"],
+            "security_rationale": proposal["security_rationale"],
+            "potential_side_effects": proposal["potential_side_effects"],
+            "critique_of_counterpart": proposal.get("critique_of_counterpart"),
+        }
+    )
 
     return {**state, "defender_a_proposal": proposal}
 
@@ -203,7 +316,10 @@ def defender_b_agent(state: AegisAgentState) -> AegisAgentState:
     counterpart = state.get("defender_a_proposal") if round_number >= 2 else None
 
     file_path = finding.get("file_path", "")
-    file_content = _read_file_safe(file_path)
+    file_content = _read_file_safe(file_path, workspace_dir=state.get("workspace_dir"))
+
+    judge_decision = state.get("judge_decision") if round_number >= 2 else None
+    retry_feedback = state.get("retry_feedback")
 
     system, user = _build_defender_prompt(
         defender_name="Defender B",
@@ -212,6 +328,8 @@ def defender_b_agent(state: AegisAgentState) -> AegisAgentState:
         file_content=file_content,
         counterpart_proposal=counterpart,
         round_number=round_number,
+        judge_decision=judge_decision,
+        retry_feedback=retry_feedback,
     )
 
     logger.info(f"[{incident_id}] Defender B generating proposal (round {round_number})...")
@@ -224,6 +342,26 @@ def defender_b_agent(state: AegisAgentState) -> AegisAgentState:
 
     proposal = _parse_defender_response(raw, "defender_b", file_path)
     logger.info(f"[{incident_id}] Defender B strategy: {proposal['strategy_name']}")
+
+    from backend.services.event_recorder import record_execution_event
+    record_execution_event(
+        run_id=incident_id,
+        event_type="defender_proposal",
+        stage="defenders",
+        agent="defender_b",
+        round_num=round_number,
+        discriminator="defender_b",
+        status="proposed",
+        title=f"Defender B: {proposal['strategy_name'][:50]}",
+        summary=f"Defense-in-depth proposal: {proposal['security_rationale'][:300]}",
+        details={
+            "strategy_name": proposal["strategy_name"],
+            "patch": proposal["patch_diff"],
+            "security_rationale": proposal["security_rationale"],
+            "potential_side_effects": proposal["potential_side_effects"],
+            "critique_of_counterpart": proposal.get("critique_of_counterpart"),
+        }
+    )
 
     # Record debate round
     debate_history = list(state.get("debate_history", []))

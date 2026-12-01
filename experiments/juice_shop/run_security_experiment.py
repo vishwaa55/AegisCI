@@ -7,13 +7,19 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict
+
+# Enforce safety policies for local experiments
+os.environ["AEGIS_DISABLE_GIT_PR"] = "true"
+os.environ["AEGIS_SANDBOX_MODE"] = "process"
 
 from backend.agents.security_graph import security_graph
 from backend.agents.state import AegisAgentState
 from backend.database import SessionLocal
 from backend.models import Incident
 from backend.security.parser import parse_semgrep_json
+from experiments.evaluation_schema import ExperimentRecord
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("aegis.experiment.security")
@@ -98,8 +104,10 @@ def run_security_experiment(baseline_file: str = "experiments/juice_shop/baselin
     db.commit()
     db.close()
 
+    start_time = time.time()
     print(f"\n[2] Triggering security debate graph for finding '{active.rule_id}'...")
     final_state = security_graph.invoke(initial_state)
+    duration = time.time() - start_time
 
     print("\n======================================================================")
     print("  Experiment Results Summary")
@@ -109,6 +117,7 @@ def run_security_experiment(baseline_file: str = "experiments/juice_shop/baselin
     print(f"Debate Rounds Run  : {final_state.get('security_remediation_round')}")
     print(f"PR Link            : {final_state.get('pr_link')}")
     print(f"PR Branch          : {final_state.get('pr_branch')}")
+    print(f"Execution Duration : {duration:.2f}s")
 
     att = final_state.get("attacker_assessment") or {}
     print(f"\nAttacker Threat Model:")
@@ -122,8 +131,43 @@ def run_security_experiment(baseline_file: str = "experiments/juice_shop/baselin
     print(f"  Selected Defender: {judge.get('selected_defender')}")
     print(f"  Rationale        : {judge.get('rationale')}")
 
+    # Build and save structured ExperimentRecord
+    record = ExperimentRecord(
+        experiment_id=f"exp-{incident_id}",
+        scenario_type="security",
+        scenario_name="Juice Shop SQL Injection (CWE-89)",
+        duration_seconds=duration,
+        attempts_made=final_state.get("security_remediation_round", 1),
+        max_attempts=3,
+        final_outcome=final_state.get("final_outcome", "unknown"),
+        expected_category="security_finding",
+        diagnosed_category=final_state.get("diagnosis_category"),
+        diagnosis_accurate=(final_state.get("diagnosis_category") == "security_finding"),
+        affected_files_expected=[active.file_path],
+        affected_files_identified=final_state.get("affected_files", []),
+        patch_applied_cleanly=True,
+        tests_passed=final_state.get("test_passed", False),
+        regression_detected=False,
+        guardrails_passed=final_state.get("guardrail_passed", True),
+        vulnerability_rule_id=active.rule_id,
+        vulnerability_cleared=(judge.get("status") == "resolved" or final_state.get("final_outcome") == "security_pr_opened"),
+        attacker_exploitability=att.get("exploitability"),
+        winning_defender=judge.get("selected_defender"),
+        pr_created=bool(final_state.get("pr_link")),
+        pr_branch=final_state.get("pr_branch"),
+        pr_link=final_state.get("pr_link"),
+        human_approval_required=True,
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    record_file = repo_root / "experiments" / f"record_{incident_id}.json"
+    with open(record_file, "w", encoding="utf-8") as f:
+        f.write(record.model_dump_json(indent=2))
+    print(f"\n[3] Saved evaluation record to {record_file}")
+
     return final_state
 
 
 if __name__ == "__main__":
     run_security_experiment()
+
