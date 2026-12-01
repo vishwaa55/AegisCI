@@ -38,16 +38,35 @@ htmlcov/
 
 # Database and vector storage
 *.db
+*.db.bak*
+*.bak_*
 *.sqlite
 *.sqlite3
 .chroma/
 chroma_data/
 
-# Logs and temporary files
+# Logs, archives, and temporary/test artifacts
 *.log
+*.zip
+*.patch
+*.pdf
+pytest_results.txt
 logs/
 *.tmp
 *.temp
+frontend/test-results/
+frontend/playwright-report/
+docs/screenshots/
+
+# External target clones & experiment outputs
+Test app 1/
+Test app 2/
+experiments/records_phase4/
+experiments/phase4_v2/
+experiments/record_*.json
+experiments/phase4_benchmark_summary.json
+experiments/juice_shop/juice-shop-source/
+experiments/juice_shop/juice_shop_*.json
 
 # Agent temporary execution / isolated sandboxes
 .agent_sandbox/

@@ -1,0 +1,104 @@
+rules:
+  # ---------------------------------------------------------------------------
+  # CWE-89: Formatted SQL Query / SQL Injection
+  # ---------------------------------------------------------------------------
+  - id: python.lang.security.audit.formatted-sql-query
+    languages: [python]
+    message: "Formatted SQL query detected (CWE-89). Use parameterized queries instead."
+    severity: WARNING
+    metadata:
+      cwe: "CWE-89"
+      owasp: "A03:2021 - Injection"
+    patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute(f"...")
+          - pattern: |
+              $SQL = f"..."
+              ...
+              $CURSOR.execute($SQL, ...)
+          - pattern: |
+              $SQL = "... %s ..." % (...)
+              ...
+              $CURSOR.execute($SQL, ...)
+
+  # ---------------------------------------------------------------------------
+  # CWE-798: Use of Hard-coded Credentials / JWT Secret
+  # ---------------------------------------------------------------------------
+  - id: generic.secrets.security.detected-jwt-secret
+    languages: [python]
+    message: "Hard-coded secret key detected (CWE-798). Secrets must be read from environment variables."
+    severity: WARNING
+    metadata:
+      cwe: "CWE-798"
+      owasp: "A02:2021 - Cryptographic Failures"
+    patterns:
+      - pattern-either:
+          - pattern: STATIC_JWT_SECRET = "..."
+          - pattern: $VAR = "owasp_juice_shop_jwt_super_secret_signing_key_2026"
+          - pattern: |
+              $SECRET = "..."
+              ...
+              token.startswith(f"{$SECRET}:")
+
+  # ---------------------------------------------------------------------------
+  # CWE-22: Path Traversal / Arbitrary File Read
+  # ---------------------------------------------------------------------------
+  - id: python.lang.security.audit.path-traversal
+    languages: [python]
+    message: "Potential path traversal file read (CWE-22). Validate path containment before access."
+    severity: WARNING
+    metadata:
+      cwe: "CWE-22"
+      owasp: "A01:2021 - Broken Access Control"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              $TARGET = os.path.join($BASE, $FILE)
+              ...
+              with open($TARGET, ...) as $F:
+                  ...
+          - pattern: |
+              $TARGET = os.path.join($BASE, $FILE)
+              ...
+              open($TARGET, ...)
+          - pattern: |
+              open(os.path.join($BASE, $FILE), ...)
+      - pattern-not: |
+          ...
+          os.path.commonpath(...)
+          ...
+      - pattern-not: |
+          ...
+          os.path.abspath($TARGET).startswith(...)
+          ...
+      - pattern-not: |
+          ...
+          os.path.realpath($TARGET).startswith(...)
+          ...
+
+  # ---------------------------------------------------------------------------
+  # CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code (Eval Injection)
+  # ---------------------------------------------------------------------------
+  - id: python.lang.security.audit.eval-detected
+    languages: [python]
+    message: "Unsafe use of eval() on dynamic expressions (CWE-95). Use ast.literal_eval or safe parser."
+    severity: ERROR
+    metadata:
+      cwe: "CWE-95"
+      owasp: "A03:2021 - Injection"
+    pattern: eval(...)
+
+  # ---------------------------------------------------------------------------
+  # CWE-502: Deserialization of Untrusted Data (Insecure Deserialization via pickle)
+  # ---------------------------------------------------------------------------
+  - id: python.lang.security.deserialization.pickle.avoid-pickle
+    languages: [python]
+    message: "Insecure pickle deserialization detected (CWE-502). Use json or safe serialization."
+    severity: ERROR
+    metadata:
+      cwe: "CWE-502"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+    patterns:
+      - pattern-either:
+          - pattern: pickle.loads(...)
+          - pattern: pickle.load(...)

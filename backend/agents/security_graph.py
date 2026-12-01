@@ -27,7 +27,7 @@ def _route_after_judge(state: AegisAgentState) -> str:
     - otherwise (rejected, rounds remain) → back to defender_a for another round
     """
     outcome = state.get("final_outcome", "")
-    if outcome in ("security_pr_opened", "security_escalated"):
+    if outcome in ("security_pr_opened", "security_escalated", "security_remediated_locally"):
         return END
 
     round_num = state.get("security_remediation_round", 1)

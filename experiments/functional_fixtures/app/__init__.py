@@ -1,0 +1,2 @@
+"""Functional fixture app package."""
+

@@ -20,11 +20,16 @@ def check_build_monitor_triage(state: AegisAgentState) -> str:
 def check_review_outcome(state: AegisAgentState) -> str:
     """
     Routing after Reviewer Agent:
-    - If tests passed: END (PR opened)
-    - If tests failed and attempts remaining: loop back to fix_proposer
+    - If tests passed: END
+    - If single_proposal_cycle or outer runner-controlled: END (outer controller handles scenario retries)
+    - If tests failed and attempts remaining in standalone mode: loop back to fix_proposer
     - If attempts exhausted: END (escalated)
     """
     if state.get("test_passed", False):
+        return END
+
+    if state.get("single_proposal_cycle", False) or state.get("benchmark_mode", False):
+        logger.info("Single proposal cycle requested by outer controller. Ending graph invocation.")
         return END
 
     current_attempt = state.get("current_attempt", 1)

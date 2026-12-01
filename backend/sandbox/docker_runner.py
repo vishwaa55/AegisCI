@@ -8,6 +8,7 @@ is unavailable or disabled.
 
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -138,7 +139,23 @@ class DockerSandbox:
         t = timeout or self.default_timeout
 
         # Check if Docker is active
-        if is_docker_available():
+        mode = os.getenv("AEGIS_SANDBOX_MODE", "auto").lower()
+        require_docker = os.getenv("AEGIS_REQUIRE_DOCKER", "false").lower() in ("true", "1", "yes")
+
+        if (mode == "docker" or require_docker) and not is_docker_available():
+            logger.error("Docker sandbox explicitly required but Docker daemon is not available.")
+            return SandboxResult(
+                exit_code=1,
+                stdout="",
+                stderr="Docker daemon unavailable and Docker isolation explicitly required.",
+                timed_out=False,
+                sandbox_type="docker_unavailable",
+                error_message="Docker daemon unavailable and Docker isolation explicitly required.",
+            )
+
+        if mode == "process":
+            return self._run_in_process(command, workspace_dir, t, env_vars)
+        if is_docker_available() and mode != "process":
             return self._run_in_docker(command, workspace_dir, t, env_vars)
         else:
             return self._run_in_process(command, workspace_dir, t, env_vars)
@@ -179,7 +196,7 @@ class DockerSandbox:
             )
 
         container = None
-        cmd_str = " ".join(command)
+        cmd_str = shlex.join(command)
 
         try:
             volumes = {
@@ -189,6 +206,7 @@ class DockerSandbox:
             clean_env = {
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONUNBUFFERED": "1",
+                "PYTHONPATH": "/workspace",
             }
             if env_vars:
                 clean_env.update(env_vars)
@@ -259,22 +277,31 @@ class DockerSandbox:
         Fallback: Run execution in an isolated process workspace.
         Cleans environment of secret tokens and executes with subprocess timeout.
         """
-        # Determine python executable
+        # Determine python / pytest executable
         clean_command = list(command)
-        if clean_command and clean_command[0] in ("python", "python3"):
-            venv_python = os.path.join(ROOT_DIR, "venv", "Scripts", "python.exe")
-            if os.path.isfile(venv_python):
-                clean_command[0] = venv_python
+        if clean_command:
+            if clean_command[0] in ("python", "python3"):
+                venv_python = os.path.join(ROOT_DIR, "venv", "Scripts", "python.exe")
+                if os.path.isfile(venv_python):
+                    clean_command[0] = venv_python
+            elif clean_command[0] == "pytest":
+                venv_pytest = os.path.join(ROOT_DIR, "venv", "Scripts", "pytest.exe")
+                if os.path.isfile(venv_pytest):
+                    clean_command[0] = venv_pytest
 
-        # Clean host environment: strip secrets
+        # Clean host environment: merge env_vars then strip all secret keys
         env = os.environ.copy()
+        if env_vars:
+            env.update(env_vars)
+
+        # Ensure the final sandbox environment is scrubbed, preventing caller-provided vars from reintroducing secrets
         for k in list(env.keys()):
             if any(term in k.upper() for term in ("TOKEN", "SECRET", "KEY", "AUTH", "PASS")):
                 del env[k]
+
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
-        if env_vars:
-            env.update(env_vars)
+        env["PYTHONPATH"] = workspace_dir + (os.pathsep + env.get("PYTHONPATH", "") if env.get("PYTHONPATH") else "")
 
         try:
             res = subprocess.run(

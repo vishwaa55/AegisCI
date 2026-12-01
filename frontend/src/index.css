@@ -1,0 +1,88 @@
+@import "@fontsource/geist-sans/400.css";
+@import "@fontsource/geist-sans/500.css";
+@import "@fontsource/geist-sans/600.css";
+@import "@fontsource/geist-sans/700.css";
+@import "@fontsource/geist-mono/400.css";
+@import "@fontsource/geist-mono/500.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #050505;
+    color: #F5F5F5;
+    font-family: 'Geist Sans', Inter, system-ui, -apple-system, sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    margin: 0;
+    padding: 0;
+  }
+}
+
+/* Telemetry typography utility */
+.telemetry {
+  font-family: 'Geist Mono', 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Motion: Live pulsing dot */
+@keyframes liveDotPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+.live-pulse {
+  animation: liveDotPulse 2.4s ease-in-out infinite;
+}
+
+/* Motion: Headline line-by-line mask reveal on load */
+@keyframes maskReveal {
+  0% {
+    transform: translateY(105%);
+  }
+  100% {
+    transform: translateY(0%);
+  }
+}
+
+.reveal-line {
+  animation: maskReveal 650ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Row arrow motion on hover: moves 3px right */
+.row-arrow {
+  transition: transform 200ms ease;
+}
+
+.group:hover .row-arrow {
+  transform: translateX(3px);
+}
+
+/* Under prefers-reduced-motion, disable all motion */
+@media (prefers-reduced-motion: reduce) {
+  .live-pulse {
+    animation: none !important;
+  }
+  .reveal-line {
+    animation: none !important;
+    transform: none !important;
+  }
+  .row-arrow {
+    transform: none !important;
+    transition: none !important;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
